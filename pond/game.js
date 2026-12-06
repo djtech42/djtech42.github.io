@@ -102,43 +102,85 @@
   // Canvas
   // ---------------------------------------------------------------------------
   const canvas = document.getElementById('game');
-  const ctx = canvas.getContext('2d');
+  // Opaque: every frame paints the whole view, so the browser needn't blend it with the page.
+  const ctx = canvas.getContext('2d', { alpha: false });
   const stage = document.getElementById('stage');
-  let dpr = 1;
-  let ui = 1; // scale for the HUD and menus (see uiSpace)
+  const UI_H = 540; // the HUD and menus also shrink to fit when the safe area is shorter than this
+  // The most canvas pixels drawn each frame, about a phone screen's worth. Bigger screens get a
+  // slightly stretched view rather than a slower game.
+  const MAX_PIXELS = 2.6e6;
+  let dpr = 1; // canvas pixels per view unit
   let viewCap = Infinity; // a level narrower than the screen (the heron's arena) caps the view at its width
+  // View units along each edge that sit under a notch, the Dynamic Island, rounded screen corners
+  // or the home indicator. The world is drawn under them; the HUD and menus keep clear.
+  let safe = { l: 0, t: 0, r: 0, b: 0 };
+  const NO_BLEED = { l: 0, t: 0, r: 0, b: 0 };
+  let bleed = NO_BLEED; // inside uiSpace: how far the view reaches past the laid-out area on each side
+
+  // Reads the safe-area insets (the page sets viewport-fit=cover, so the view can reach the screen's edges).
+  const safeProbe = document.createElement('div');
+  safeProbe.style.cssText = 'position:fixed;inset:0;visibility:hidden;pointer-events:none;' +
+    'padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)';
+  document.body.appendChild(safeProbe);
 
   function resize() {
-    dpr = Math.min(window.devicePixelRatio || 1, 2);
     const cs = getComputedStyle(stage);
-    const aw = stage.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
-    const ah = stage.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
+    const pl = parseFloat(cs.paddingLeft), pt = parseFloat(cs.paddingTop);
+    const aw = stage.clientWidth - pl - parseFloat(cs.paddingRight);
+    const ah = stage.clientHeight - pt - parseFloat(cs.paddingBottom);
     const aspect = aw > 0 && ah > 0 ? aw / ah : 16 / 9;
     W = Math.round(Math.max(H * MIN_ASPECT, Math.min(H * aspect, H * MAX_ASPECT, viewCap)));
-    ui = Math.min(1, W / UI_W);
     const scale = aw > 0 && ah > 0 ? Math.min(aw / W, ah / H) : 1;
-    canvas.style.width = `${W * scale}px`;
-    canvas.style.height = `${H * scale}px`;
-    canvas.width = W * dpr;
-    canvas.height = H * dpr;
+    const cw = W * scale, ch = H * scale;
+    canvas.style.width = `${cw}px`;
+    canvas.style.height = `${ch}px`;
+    // One canvas pixel per screen pixel, within the budget. Kept to a whole number of pixels per
+    // tile so that, with the camera on whole pixels too (see render), tiles meet without seams.
+    dpr = Math.min(scale * (window.devicePixelRatio || 1), Math.sqrt(MAX_PIXELS / (W * H)));
+    dpr = Math.max(1, Math.floor(dpr * T)) / T;
+    // Resizing clears the canvas, so only when it changes.
+    const pw = Math.round(W * dpr), ph = Math.round(H * dpr);
+    if (canvas.width !== pw || canvas.height !== ph) {
+      canvas.width = pw;
+      canvas.height = ph;
+    }
+    // Where the canvas sits (the stage centers it), and how much of it the safe area leaves out.
+    const left = pl + (aw - cw) / 2, top = pt + (ah - ch) / 2;
+    const right = stage.clientWidth - left - cw, bottom = stage.clientHeight - top - ch;
+    const ps = getComputedStyle(safeProbe);
+    safe = {
+      l: Math.max(0, parseFloat(ps.paddingLeft) - left) / scale,
+      t: Math.max(0, parseFloat(ps.paddingTop) - top) / scale,
+      r: Math.max(0, parseFloat(ps.paddingRight) - right) / scale,
+      b: Math.max(0, parseFloat(ps.paddingBottom) - bottom) / scale,
+    };
+    // Rounded corners and a shadow only when the view doesn't fill the screen.
+    canvas.classList.toggle('framed', left > 1 || top > 1 || right > 1 || bottom > 1);
   }
   window.addEventListener('resize', resize);
+  // On iOS, turning the device can fire 'resize' before the stage has its new size.
+  if (window.ResizeObserver) new ResizeObserver(resize).observe(stage);
   resize();
 
-  // Draws HUD or menu art laid out for at least UI_W wide, scaled down to fit a narrower view.
-  // W and H read as the scaled-up size while it runs, so layouts keep using them as usual.
+  // Draws HUD or menu art laid out for at least UI_W × UI_H inside the safe area, scaled down to
+  // fit a smaller one. W and H read as that area's size while it runs, so layouts keep using them
+  // as usual; anything meant to reach the screen's edges (dimming, the ground) adds `bleed`.
   function uiSpace(draw) {
-    if (ui === 1) return draw();
     const w = W, h = H;
+    const sw = w - safe.l - safe.r, sh = h - safe.t - safe.b;
+    const ui = Math.min(1, sw / UI_W, sh / UI_H);
     ctx.save();
+    ctx.translate(safe.l, safe.t);
     ctx.scale(ui, ui);
-    W = w / ui;
-    H = h / ui;
+    W = sw / ui;
+    H = sh / ui;
+    bleed = { l: safe.l / ui, t: safe.t / ui, r: safe.r / ui, b: safe.b / ui };
     try {
       draw();
     } finally {
       W = w;
       H = h;
+      bleed = NO_BLEED;
       ctx.restore();
     }
   }
@@ -316,7 +358,8 @@
         } catch (err) {
           this.ctx = null;
         }
-      } else if (this.ctx.state === 'suspended') {
+      } else if (this.ctx.state !== 'running') {
+        // 'suspended', or 'interrupted' after a phone call or Siri on iOS
         this.ctx.resume();
       }
     },
@@ -1188,6 +1231,7 @@
   let musicOn = loadNumber(MUSIC_OFF_KEY) === 0;
   let justUnlocked = false; // shows a note on the victory screen the first time
   let foundLilies = loadLilies(); // names of levels whose golden lily has been found
+  let lilyLife = false; // the current level's golden lily has given its extra life (restarting can't farm it)
   let savedRun = loadRun(); // the run Continue resumes, or null
   let inTutorial = false;
   let touchMode = false; // set once the player touches the screen; swaps key hints for tap hints
@@ -1214,6 +1258,7 @@
   const titleItems = () => titleMenu().map((item) => item.label);
   // Level select: the tutorial, then every level, then a way back (touch screens have no Esc).
   const selectItems = () => [`Tutorial: ${window.TUTORIAL.name}`, ...window.LEVELS.map((l, i) => `${i + 1}. ${l.name}`), 'Back'];
+  const gameOverItems = () => ['Try level again', 'Quit to title'];
   const pauseItems = () => ['Resume', 'Restart level', `Sound: ${audio.muted ? 'Off' : 'On'}`, `Music: ${musicOn ? 'On' : 'Off'}`, 'Quit to title'];
 
   // Dev mode: jump straight to any level. Dev runs never save a best score.
@@ -1785,8 +1830,10 @@
     state = 'playing';
   }
 
-  function loadLevel(i) {
+  // A restart replays the same visit to the level, so its lily doesn't give another life.
+  function loadLevel(i, restart = false) {
     levelIndex = i;
+    if (!restart) lilyLife = false;
     inTutorial = false;
     enterLevel(window.LEVELS[i]);
     saveRun();
@@ -1803,6 +1850,7 @@
       lives,
       checkpoint: level.checkpoints.findIndex((c) => c.active),
       time: level.time,
+      lilyLife,
     };
     writeRun(savedRun);
   }
@@ -1810,7 +1858,14 @@
   function setRunAt(i) {
     if (i >= window.LEVELS.length) { endRun(); return; }
     if (devRun) return;
-    savedRun = { level: i, name: window.LEVELS[i].name, score, lives, checkpoint: -1, time: 0 };
+    savedRun = { level: i, name: window.LEVELS[i].name, score, lives, checkpoint: -1, time: 0, lilyLife: false };
+    writeRun(savedRun);
+  }
+  // After a game over the run carries on from the start of the same level, with full lives and
+  // the score back to 0, so quitting from the Game Over screen still leaves a run to Continue.
+  function setRunAfterGameOver() {
+    if (devRun) return;
+    savedRun = { level: levelIndex, name: level.name, score: 0, lives: START_LIVES, checkpoint: -1, time: 0, lilyLife: false };
     writeRun(savedRun);
   }
   function endRun() {
@@ -1825,6 +1880,7 @@
     const run = savedRun;
     score = run.score;
     lives = run.lives;
+    lilyLife = !!run.lilyLife;
     levelIndex = run.level;
     inTutorial = false;
     enterLevel(window.LEVELS[run.level]);
@@ -1858,7 +1914,16 @@
   function restartLevel() {
     score = levelStartScore;
     if (inTutorial) enterLevel(window.TUTORIAL);
-    else loadLevel(levelIndex);
+    else loadLevel(levelIndex, true);
+  }
+
+  // Try again from the Game Over screen: the same level from the start, with full lives and
+  // the score back to 0 (so a best score only ever comes from a run without a game over).
+  function tryAgain() {
+    score = 0;
+    lives = START_LIVES;
+    loadLevel(levelIndex);
+    sfx.croak();
   }
 
   function goToTitle() {
@@ -2142,6 +2207,7 @@
           if (lives <= 0) {
             state = 'gameover';
             stateTimer = 0.8;
+            menuIndex = 0;
             recordHighScore();
           } else {
             respawn();
@@ -2182,6 +2248,18 @@
         break;
 
       case 'gameover':
+        stateTimer -= dt;
+        if (stateTimer > 0) break;
+        menuNav(gameOverItems().length);
+        // Not 'back': B is also the tongue, and mashing it while dying shouldn't quit the run.
+        if (tapped('pause') || tapped('quit')) quitToTitle();
+        else if (tapped('restart')) tryAgain();
+        else if (tapped('confirm')) {
+          if (menuIndex === 0) tryAgain();
+          else quitToTitle();
+        }
+        break;
+
       case 'victory':
         stateTimer -= dt;
         if (stateTimer <= 0 && tapped('confirm')) { sfx.select(); goToTitle(); }
@@ -2316,6 +2394,13 @@
     l.taken = true;
     addScore(1000);
     popup(l.x + l.w / 2, l.y - 10, 'Golden lily! +1000', '#ffe066');
+    // An extra life, once per visit to the level (the tutorial has unlimited lives anyway).
+    if (!inTutorial && !lilyLife) {
+      lilyLife = true;
+      lives++;
+      popup(l.x + l.w / 2, l.y - 34, '+1 life', '#b9f6ca', 1.4);
+      saveRun();
+    }
     burst(l.x + l.w / 2, l.y + l.h / 2, 24, '#ffd54f', { speed: 220, life: 0.9, grav: 200 });
     [784, 988, 1175, 1568].forEach((f, i) => audio.tone('triangle', f, f, 0.18, 0.4, i * 0.09));
     shake = 3;
@@ -3283,9 +3368,10 @@
   function killPlayer(fell) {
     if (state !== 'playing') return;
     if (!inTutorial && !(devRun && devInvincible)) lives--;
-    // Saved straight away so quitting mid-fall can't undo a lost life. Game over ends the run.
+    // Saved straight away so quitting mid-fall can't undo a lost life. After a game over the
+    // run picks up from the start of this level.
     if (lives > 0) saveRun();
-    else if (!inTutorial) endRun();
+    else if (!inTutorial) setRunAfterGameOver();
     state = 'dying';
     stateTimer = fell ? 1.0 : 1.6;
     sfx.die();
@@ -3397,8 +3483,8 @@
 
     const sx = shake > 0 ? rand(-shake, shake) * 0.5 : 0;
     const sy = shake > 0 ? rand(-shake, shake) * 0.5 : 0;
-    const ox = Math.round(-cam.x + sx);
-    const oy = Math.round(-cam.y + sy);
+    const ox = Math.round((-cam.x + sx) * dpr) / dpr;
+    const oy = Math.round((-cam.y + sy) * dpr) / dpr;
 
     ctx.save();
     ctx.translate(ox, oy);
@@ -3839,7 +3925,7 @@
   function drawHeronWarning() {
     const b = level.boss;
     if (!b || b.state !== 'warn') return;
-    const x = b.swoopSide > 0 ? W - 44 : 44, y = b.bodyY - cam.y;
+    const x = b.swoopSide > 0 ? W - safe.r - 44 : safe.l + 44, y = b.bodyY - cam.y;
     const a = 0.75 + 0.25 * Math.sin(time * 18);
     const r = 22 + 3 * Math.sin(time * 18);
     ctx.fillStyle = `rgba(215, 35, 35, ${a})`;
@@ -4211,7 +4297,7 @@
       const bw = Math.max(...sign.lines.map((l) => ctx.measureText(l).width)) + 28;
       const bh = sign.lines.length * lineH + 18;
       const cx = sign.x + T / 2 + (sign.crawl || 0);
-      const bx = clamp(cx - bw / 2, cam.x + 10, cam.x + W - bw - 10);
+      const bx = clamp(cx - bw / 2, cam.x + safe.l + 10, cam.x + W - safe.r - bw - 10);
       const lift = sign.kind === 'snail' ? 40 : sign.kind === 'escort' ? 62 : 0;
       const by = sign.y - bh - 18 - lift + (1 - sign.show) * 8;
       ctx.globalAlpha = sign.show;
@@ -4508,12 +4594,15 @@
       lightCanvas = document.createElement('canvas');
       lightCtx = lightCanvas.getContext('2d');
     }
-    if (lightCanvas.width !== canvas.width || lightCanvas.height !== canvas.height) {
-      lightCanvas.width = canvas.width;
-      lightCanvas.height = canvas.height;
+    // The light is all soft edges, so it's worked out at half resolution and stretched to fit:
+    // a quarter of the pixels to fill on every night frame.
+    const lw = Math.ceil(canvas.width / 2), lh = Math.ceil(canvas.height / 2);
+    if (lightCanvas.width !== lw || lightCanvas.height !== lh) {
+      lightCanvas.width = lw;
+      lightCanvas.height = lh;
     }
     const l = lightCtx;
-    l.setTransform(dpr, 0, 0, dpr, 0, 0);
+    l.setTransform(lw / W, 0, 0, lh / H, 0, 0);
     l.globalCompositeOperation = 'source-over';
     l.clearRect(0, 0, W, H);
     const shade = l.createLinearGradient(0, 0, 0, H);
@@ -4538,7 +4627,7 @@
     }
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.drawImage(lightCanvas, 0, 0);
+    ctx.drawImage(lightCanvas, 0, 0, canvas.width, canvas.height);
     ctx.restore();
     // A warm glow on top of the fireflies
     ctx.globalCompositeOperation = 'lighter';
@@ -5075,7 +5164,7 @@
 
   function panel(w, h) {
     ctx.fillStyle = 'rgba(10, 25, 20, 0.45)';
-    ctx.fillRect(0, 0, W, H);
+    ctx.fillRect(-bleed.l, -bleed.t, W + bleed.l + bleed.r, H + bleed.t + bleed.b);
     ctx.fillStyle = '#1f4a31';
     ctx.strokeStyle = '#9be07d';
     ctx.lineWidth = 3;
@@ -5137,7 +5226,8 @@
       text(`Hearts left: ${player.hearts}   +${b.hearts}`, W / 2, H / 2 - 6, 20, '#fff', 'center', 'normal');
       if (level.lilies.length) {
         const got = level.lilies.every((l) => l.taken);
-        text(got ? 'Golden lily: found!  +1000' : 'Golden lily: still hidden somewhere…', W / 2, H / 2 + 26, 20,
+        const found = 'Golden lily: found!  +1000' + (inTutorial ? '' : '  +1 life');
+        text(got ? found : 'Golden lily: still hidden somewhere…', W / 2, H / 2 + 26, 20,
           got ? '#ffe066' : '#b9d8c0', 'center', got ? 'bold' : 'normal');
       }
       if (b.allFlies) text(`All flies bonus!  +${b.allFlies}`, W / 2, H / 2 + 58, 20, '#b9f6ca', 'center');
@@ -5147,11 +5237,13 @@
         if (quit) text(quit, W / 2, H / 2 + 138, 13, '#b9d8c0', 'center', 'normal');
       }
     } else if (state === 'gameover') {
-      panel(420, 240);
-      text('Game Over', W / 2, H / 2 - 60, 44, '#ff8a80', 'center');
-      text(`Score: ${score}`, W / 2, H / 2, 22, '#fff', 'center');
-      text(`Best: ${highScore}`, W / 2, H / 2 + 32, 18, '#dff5e3', 'center', 'normal');
-      if (stateTimer <= 0) blinkPrompt(hint('Press Enter', 'Tap to continue', 'Press A'), H / 2 + 80);
+      panel(460, 340);
+      text('Game Over', W / 2, H / 2 - 118, 44, '#ff8a80', 'center');
+      text(`Score: ${score}`, W / 2, H / 2 - 64, 22, '#fff', 'center');
+      text(`Best: ${highScore}`, W / 2, H / 2 - 34, 18, '#dff5e3', 'center', 'normal');
+      text(`Trying again starts ${level.name} over`, W / 2, H / 2 - 2, 15, '#b9d8c0', 'center', 'normal');
+      text(`with ${START_LIVES} lives, and your score goes back to 0.`, W / 2, H / 2 + 18, 15, '#b9d8c0', 'center', 'normal');
+      if (stateTimer <= 0) drawMenu(gameOverItems(), H / 2 + 66, 260, 42);
     } else if (state === 'victory') {
       panel(540, 340);
       text('You saved the pond!', W / 2, H / 2 - 120, 38, '#ffe066', 'center');
@@ -5165,11 +5257,17 @@
     }
   }
 
-  function drawSelectScreen() {
+  // The plain ground along the bottom of the level select and dev screens
+  function groundStrip() {
+    const x = -bleed.l, w = W + bleed.l + bleed.r;
     ctx.fillStyle = THEMES.meadow.dirt;
-    ctx.fillRect(0, H - 70, W, 70);
+    ctx.fillRect(x, H - 70, w, 70 + bleed.b);
     ctx.fillStyle = THEMES.meadow.grass;
-    ctx.fillRect(0, H - 70, W, 8);
+    ctx.fillRect(x, H - 70, w, 8);
+  }
+
+  function drawSelectScreen() {
+    groundStrip();
     const items = selectItems();
     const gap = 36;
     panel(520, 116 + items.length * gap);
@@ -5191,10 +5289,7 @@
   }
 
   function drawDevScreen() {
-    ctx.fillStyle = THEMES.meadow.dirt;
-    ctx.fillRect(0, H - 70, W, 70);
-    ctx.fillStyle = THEMES.meadow.grass;
-    ctx.fillRect(0, H - 70, W, 8);
+    groundStrip();
     const items = devItems();
     const gap = 33;
     panel(520, 110 + items.length * gap);
@@ -5207,18 +5302,19 @@
   function drawTitle() {
     // Ground strip
     const gy = H - 70;
-    for (let x = -((cam.x) % T) - T; x < W + T; x += T) {
-      const tx = Math.floor((x + cam.x) / T);
-      ctx.fillStyle = THEMES.meadow.dirt;
-      ctx.fillRect(x, gy, T, 70);
-      ctx.fillStyle = THEMES.meadow.dirtDark;
-      const h = hash(tx, 3);
+    // One long strip rather than a run of tiles, so the scaled-down menus show no seams between them.
+    const gx = -bleed.l, gw = W + bleed.l + bleed.r;
+    ctx.fillStyle = THEMES.meadow.dirt;
+    ctx.fillRect(gx, gy, gw, 70 + bleed.b);
+    ctx.fillStyle = THEMES.meadow.dirtDark;
+    for (let x = -((cam.x) % T) - T - Math.ceil(bleed.l / T) * T; x < W + bleed.r + T; x += T) {
+      const h = hash(Math.floor((x + cam.x) / T), 3);
       ctx.fillRect(x + (h % 22) + 3, gy + 24 + ((h >>> 5) % 30), 5, 4);
-      ctx.fillStyle = THEMES.meadow.grass;
-      ctx.fillRect(x, gy, T, 8);
-      ctx.fillStyle = THEMES.meadow.grassLight;
-      ctx.fillRect(x, gy, T, 3);
     }
+    ctx.fillStyle = THEMES.meadow.grass;
+    ctx.fillRect(gx, gy, gw, 8);
+    ctx.fillStyle = THEMES.meadow.grassLight;
+    ctx.fillRect(gx, gy, gw, 3);
 
     const hop = Math.abs(Math.sin(time * 3.2));
     const sq = hop < 0.15 ? 0.85 : 1;
@@ -5304,9 +5400,22 @@
 
   let last = performance.now();
   let acc = 0;
+  let frameAvg = STEP; // running average of the time between frames
   function frame(now) {
-    acc += Math.min(0.1, (now - last) / 1000);
+    let dt = (now - last) / 1000;
     last = now;
+    if (dt > 0 && dt < 0.1) frameAvg += (dt - frameAvg) * 0.05;
+    // Frame times wobble around the screen's refresh interval. Left as they are, the leftover time
+    // sometimes adds up to an extra update in one frame and none in the next, which shows as a
+    // stutter. So on a screen refreshing at 60 Hz (or 30, as in iOS Low Power Mode), a frame close
+    // to a whole number of steps counts as exactly that many.
+    const steps = Math.round(dt / STEP), rate = Math.round(frameAvg / STEP);
+    if (steps >= 1 && rate >= 1 && Math.abs(frameAvg - rate * STEP) < STEP * 0.04 &&
+        Math.abs(dt - steps * STEP) < STEP * 0.25) {
+      dt = steps * STEP;
+      acc = Math.min(acc, STEP * 0.5);
+    }
+    acc += Math.min(0.1, dt);
     pollGamepads();
     while (acc >= STEP) {
       update(STEP);

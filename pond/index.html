@@ -19,7 +19,9 @@
       user-select: none;
       -webkit-touch-callout: none;
     }
-    /* The area the game fits into. game.js picks the view's width to match its shape. */
+    /* The area the game fits into. game.js picks the view's width to match its shape. The view
+       reaches under the notch, Dynamic Island and rounded corners; game.js keeps the HUD and
+       menus inside the safe area. */
     #stage {
       box-sizing: border-box;
       height: 100%;
@@ -27,7 +29,6 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
     }
     /* Phones held upright: the game sits above the on-screen controls instead of under them */
     @media (orientation: portrait) {
@@ -37,9 +38,12 @@
     }
     canvas {
       display: block;
+      touch-action: none;
+    }
+    /* Only when the view doesn't fill the screen (set by game.js) */
+    canvas.framed {
       border-radius: 6px;
       box-shadow: 0 10px 40px rgba(0, 0, 0, 0.5);
-      touch-action: none;
     }
 
     /* On-screen controls, shown once the screen is touched */
@@ -71,12 +75,13 @@
       height: min(64px, 15vw);
       border-radius: 50%;
       border: 2px solid rgba(255, 255, 255, 0.45);
-      background: rgba(20, 40, 30, 0.35);
+      /* No backdrop blur: the game changes under the buttons every frame, so the blur would
+         have to be redone every frame too. */
+      background: rgba(20, 40, 30, 0.4);
       color: #fff;
       font: bold 22px "Trebuchet MS", system-ui, sans-serif;
       touch-action: none;
       -webkit-tap-highlight-color: transparent;
-      backdrop-filter: blur(2px);
     }
     #touch button.on {
       background: rgba(155, 224, 125, 0.45);
